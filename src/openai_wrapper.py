@@ -79,7 +79,7 @@ class OpenAIWrapper:
             model=model or self.settings.chat_model,
             messages=messages,
             temperature=temperature,
-            max_tokens=max_tokens or self.settings.max_completion_tokens,
+            max_completion_tokens=max_tokens or self.settings.max_completion_tokens,
         )
         return response.choices[0].message.content or ""
 
@@ -102,7 +102,7 @@ class OpenAIWrapper:
             model=model or self.settings.tool_model,
             messages=[*messages, {"role": "system", "content": schema_prompt}],
             temperature=temperature,
-            max_tokens=max_tokens or self.settings.max_completion_tokens,
+            max_completion_tokens=max_tokens or self.settings.max_completion_tokens,
             response_format={"type": "json_object"},
         )
         raw_json = response.choices[0].message.content or "{}"
@@ -152,7 +152,7 @@ class OpenAIWrapper:
                 tools=openai_tools,
                 tool_choice="auto",
                 temperature=temperature,
-                max_tokens=self.settings.max_completion_tokens,
+                max_completion_tokens=self.settings.max_completion_tokens,
             )
             assistant_message = response.choices[0].message
             assistant_payload = {
