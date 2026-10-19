@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import numpy as np
 import openai
 import tiktoken
+from openai.types.chat import (
+    ChatCompletionAssistantMessageParam,
+    ChatCompletionMessageParam,
+    ChatCompletionSystemMessageParam,
+    ChatCompletionToolMessageParam,
+    ChatCompletionToolUnionParam,
+    ChatCompletionUserMessageParam,
+)
 from pydantic import BaseModel
 
 from src.config import Settings, get_settings
@@ -19,7 +27,7 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 @dataclass(slots=True)
 class ToolRunResult:
     final_text: str
-    messages: list[dict[str, Any]]
+    messages: list[ChatCompletionMessageParam]
     tools_used: list[str]
 
 
@@ -57,19 +65,21 @@ class OpenAIWrapper:
     def build_messages(
         self,
         system_prompt: str,
-        conversation: list[dict[str, Any]] | None = None,
+        conversation: list[ChatCompletionMessageParam] | None = None,
         user_message: str | None = None,
-    ) -> list[dict[str, Any]]:
-        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    ) -> list[ChatCompletionMessageParam]:
+        messages: list[ChatCompletionMessageParam] = [
+            ChatCompletionSystemMessageParam(role="system", content=system_prompt)
+        ]
         if conversation:
             messages.extend(conversation)
         if user_message is not None:
-            messages.append({"role": "user", "content": user_message})
+            messages.append(ChatCompletionUserMessageParam(role="user", content=user_message))
         return messages
 
     def generate_text(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ChatCompletionMessageParam],
         model: str | None = None,
         temperature: float = 0.2,
         max_tokens: int | None = None,
@@ -85,7 +95,7 @@ class OpenAIWrapper:
 
     def generate_structured_output(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ChatCompletionMessageParam],
         output_schema: type[SchemaT],
         model: str | None = None,
         temperature: float = 0.1,
@@ -98,9 +108,13 @@ class OpenAIWrapper:
             "Do not wrap the JSON in markdown fences. "
             f"Schema: {schema_json}"
         )
+        structured_messages: list[ChatCompletionMessageParam] = [
+            *messages,
+            ChatCompletionSystemMessageParam(role="system", content=schema_prompt),
+        ]
         response = self.client.chat.completions.create(
             model=model or self.settings.tool_model,
-            messages=[*messages, {"role": "system", "content": schema_prompt}],
+            messages=structured_messages,
             temperature=temperature,
             max_completion_tokens=max_tokens or self.settings.max_completion_tokens,
             response_format={"type": "json_object"},
@@ -133,7 +147,7 @@ class OpenAIWrapper:
 
     def run_tool_loop(
         self,
-        messages: list[dict[str, Any]],
+        messages: list[ChatCompletionMessageParam],
         tools: list[LocalTool],
         model: str | None = None,
         temperature: float = 0.1,
@@ -141,8 +155,12 @@ class OpenAIWrapper:
     ) -> ToolRunResult:
         self._require_api_key()
         tool_map = {tool.name: tool for tool in tools}
-        openai_tools = [tool.to_openai_tool() for tool in tools]
-        working_messages = [*messages]
+        # LocalTool uses a generic JSON-schema mapping; the SDK expects its
+        # TypedDict representation of that same function-tool payload.
+        openai_tools = cast(
+            list[ChatCompletionToolUnionParam], [tool.to_openai_tool() for tool in tools]
+        )
+        working_messages: list[ChatCompletionMessageParam] = [*messages]
         tools_used: list[str] = []
 
         for _ in range(max_steps):
@@ -155,12 +173,15 @@ class OpenAIWrapper:
                 max_completion_tokens=self.settings.max_completion_tokens,
             )
             assistant_message = response.choices[0].message
-            assistant_payload = {
+            assistant_payload: ChatCompletionAssistantMessageParam = {
                 "role": "assistant",
                 "content": assistant_message.content or "",
             }
             if assistant_message.tool_calls:
-                assistant_payload["tool_calls"] = [tool_call.model_dump() for tool_call in assistant_message.tool_calls]
+                # SDK response tool calls serialize to the request payload shape.
+                assistant_payload["tool_calls"] = cast(
+                    Any, [tool_call.model_dump() for tool_call in assistant_message.tool_calls]
+                )
             working_messages.append(assistant_payload)
 
             if not assistant_message.tool_calls:
@@ -171,17 +192,18 @@ class OpenAIWrapper:
                 )
 
             for tool_call in assistant_message.tool_calls:
+                if tool_call.type != "function":
+                    raise RuntimeError(f"Unsupported tool call type: {tool_call.type}")
                 arguments = json.loads(tool_call.function.arguments)
                 tool = tool_map[tool_call.function.name]
                 tool_result = tool.handler(**arguments)
                 tools_used.append(tool.name)
                 working_messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "name": tool.name,
-                        "content": tool_result,
-                    }
+                    ChatCompletionToolMessageParam(
+                        role="tool",
+                        tool_call_id=tool_call.id,
+                        content=tool_result,
+                    )
                 )
 
         raise RuntimeError("Tool loop exceeded the maximum number of steps.")
